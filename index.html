@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#4b7335">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>NDF TM</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#f3f5f4;color:#1c2b27}
+header{background:#4b7335;color:#fff;padding:14px 16px;display:flex;justify-content:space-between;align-items:center}
+header h1{margin:0;font-size:20px}
+header button{background:none;border:0;color:#fff;font-size:22px}
+main{padding:16px;max-width:520px;margin:auto}
+label{display:block;margin:12px 0 4px;font-size:14px;color:#456}
+input{width:100%;padding:12px;font-size:17px;border:1px solid #bcc9c4;border-radius:8px;background:#fff}
+.btn{display:block;width:100%;padding:18px;margin-top:14px;font-size:19px;border:0;border-radius:10px;background:#4b7335;color:#fff}
+.btn.sec{background:#fff;color:#4b7335;border:2px solid #4b7335;font-size:17px;padding:14px}
+#log{margin-top:16px;font-size:15px}
+#log div{padding:10px;border-radius:8px;margin-bottom:6px;background:#dff3e9}
+#log div.ko{background:#fde2e0}
+#log div.wait{background:#fff3cd}
+#queue{margin-top:10px;font-size:14px;color:#a55}
+#settings{display:none}
+.small{font-size:13px;color:#667}
+</style>
+</head>
+<body>
+<header><h1>NDF TM</h1><button id="gear" title="Réglages">⚙</button></header>
+<main>
+<section id="home">
+  <button class="btn" id="photoBtn">📷 Photographier un justificatif</button>
+  <input type="file" id="cam" accept="image/*" capture="environment" hidden>
+  <button class="btn sec" id="galBtn">🖼 Choisir depuis la galerie</button>
+  <input type="file" id="gal" accept="image/*" multiple hidden>
+  <div id="log"></div>
+  <div id="queue"></div>
+</section>
+
+<section id="settings">
+  <h2>Réglages</h2>
+  <label>Identifiant Infomaniak (email)</label>
+  <input id="user" type="email" autocomplete="off">
+  <label>Mot de passe d'application kDrive</label>
+  <input id="pass" type="password" autocomplete="off">
+  <label>Adresse WebDAV</label>
+  <input id="server" value="https://connect.drive.infomaniak.com">
+  <label>Dossier de dépôt dans kDrive</label>
+  <input id="folder" value="/Notes de frais/À traiter">
+  <button class="btn" id="save">Enregistrer</button>
+  <button class="btn sec" id="test">Tester la connexion</button>
+  <button class="btn sec" id="back">Retour</button>
+  <p class="small">Les identifiants restent uniquement sur ce téléphone.</p>
+  <div id="msg2"></div>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const cfg = () => Object.assign({user:'',pass:'',server:'https://connect.drive.infomaniak.com',folder:'/Notes de frais/À traiter'}, JSON.parse(localStorage.ndftm||'{}'));
+
+// ---------- file d'attente hors ligne (IndexedDB)
+const db = new Promise((res,rej)=>{const r=indexedDB.open('ndftm',2);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains('q'))r.result.createObjectStore('q',{autoIncrement:true})};r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
+async function qAdd(item){const d=await db;return new Promise((res,rej)=>{const t=d.transaction('q','readwrite');t.objectStore('q').add(item);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
+async function qDel(k){const d=await db;return new Promise(res=>{const t=d.transaction('q','readwrite');t.objectStore('q').delete(k);t.oncomplete=res})}
+async function qAll(){const d=await db;return new Promise(res=>{const out=[];const c=d.transaction('q').objectStore('q').openCursor();c.onsuccess=()=>{const x=c.result;if(x){out.push({k:x.key,v:x.value});x.continue()}else res(out)}})}
+
+// ---------- utilitaires
+function compress(file){return new Promise((res,rej)=>{
+  const img=new Image(),u=URL.createObjectURL(file);
+  img.onload=()=>{const M=2200;let w=img.width,h=img.height;const k=Math.min(1,M/Math.max(w,h));w=Math.round(w*k);h=Math.round(h*k);
+    const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(img,0,0,w,h);
+    c.toBlob(b=>{URL.revokeObjectURL(u);b?res(b):rej(new Error('Compression impossible'))},'image/jpeg',.85)};
+  img.onerror=()=>rej(new Error('Image illisible'));img.src=u})}
+const pad=n=>String(n).padStart(2,'0');
+function stamp(d){return String(d.getFullYear()).slice(2)+pad(d.getMonth()+1)+pad(d.getDate())+'-'+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds())}
+const auth=()=>'Basic '+btoa(unescape(encodeURIComponent(cfg().user+':'+cfg().pass)));
+const enc=p=>p.split('/').map(encodeURIComponent).join('/');
+const base=()=>cfg().server.replace(/\/$/,'');
+function log(text,cls){const d=document.createElement('div');d.textContent=text;if(cls)d.className=cls;$('log').prepend(d);return d}
+
+async function mkcols(folder){
+  let cur='';
+  for(const seg of folder.split('/').filter(Boolean)){
+    cur+='/'+seg;
+    const r=await fetch(base()+enc(cur)+'/',{method:'MKCOL',headers:{Authorization:auth()}});
+    if(r.status===401) throw new Error('identifiants refusés (401)');
+    if(r.status>=400&&r.status!==405) throw new Error('dossier '+cur+' : HTTP '+r.status);
+  }
+}
+async function exists(url){const r=await fetch(url,{method:'HEAD',headers:{Authorization:auth()}});return r.status===200}
+async function upload(item){
+  const c=cfg();if(!c.user||!c.pass) throw new Error('identifiants non renseignés (⚙)');
+  await mkcols(c.folder);
+  let url,k=0;
+  do{url=base()+enc(c.folder+'/'+item.name+(k?' ('+k+')':'')+'.jpg');k++}while(await exists(url));
+  const r=await fetch(url,{method:'PUT',headers:{Authorization:auth(),'Content-Type':'image/jpeg'},body:item.blob});
+  if(![200,201,204].includes(r.status)) throw new Error('envoi refusé (HTTP '+r.status+')');
+  return decodeURIComponent(url.split('/').pop());
+}
+
+// ---------- envoi
+let seq=0;
+async function handle(files){
+  for(const f of files){
+    const name=stamp(new Date(f.lastModified||Date.now()))+'-'+(++seq)+' NDF';
+    const line=log('Envoi de '+name+'…','wait');
+    try{
+      const blob=await compress(f),item={name,blob};
+      try{const n=await upload(item);line.className='';line.textContent='✔ '+n}
+      catch(e){await qAdd(item);line.className='ko';line.textContent='En attente sur le téléphone ('+e.message+')'}
+    }catch(e){line.className='ko';line.textContent='✘ '+e.message}
+  }
+  showQueue();
+}
+async function showQueue(){
+  const q=await qAll();$('queue').innerHTML=q.length?'⏳ '+q.length+' justificatif(s) en attente — <a href="#" id="retry">renvoyer</a>':'';
+  if(q.length)$('retry').onclick=async e=>{e.preventDefault();await flush()};
+}
+async function flush(){
+  for(const {k,v} of await qAll()){try{const n=await upload(v);await qDel(k);log('✔ '+n)}catch(e){log('Renvoi impossible : '+e.message,'ko');break}}
+  showQueue();
+}
+addEventListener('online',flush);
+
+$('photoBtn').onclick=()=>{$('cam').value='';$('cam').click()};
+$('galBtn').onclick=()=>{$('gal').value='';$('gal').click()};
+$('cam').onchange=e=>handle([...e.target.files]);
+$('gal').onchange=e=>handle([...e.target.files]);
+
+// ---------- réglages
+$('gear').onclick=()=>{const c=cfg();['user','pass','server','folder'].forEach(k=>$(k).value=c[k]);$('home').style.display='none';$('settings').style.display='block'};
+$('back').onclick=()=>{$('settings').style.display='none';$('home').style.display='block'};
+$('save').onclick=()=>{localStorage.ndftm=JSON.stringify({user:$('user').value.trim(),pass:$('pass').value,server:$('server').value.trim(),folder:'/'+$('folder').value.trim().replace(/^\/+|\/+$/g,'')});$('msg2').textContent='Enregistré.'};
+$('test').onclick=async()=>{$('save').click();
+  try{await mkcols(cfg().folder);$('msg2').textContent='✔ Connexion OK, dossier prêt.'}
+  catch(e){$('msg2').textContent='✘ '+e.message}};
+
+if(!cfg().user) $('gear').click();
+showQueue();
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
